@@ -2,20 +2,14 @@ import torch
 import numpy as np
 
 
-def fit(train_loader, val_loader, model, loss_fn, optimizer, scheduler, n_epochs, cuda, log_interval, metrics=[],
-        start_epoch=0):
+def fit(train_loader, val_loader, model, loss_fn, optimizer, scheduler, n_epochs, cuda, log_interval, metrics=(),
+        start_epoch=0, on_epoch_end=None):
     """
     通用训练循环
     支持 Siamese 网络和 Triplet 网络的训练。
     """
     # 如果是从断点恢复，更新调度器到对应epoch
-    for epoch in range(0, start_epoch):
-        scheduler.step()
-
     for epoch in range(start_epoch, n_epochs):
-        scheduler.step()
-
-        # 训练阶段
         train_loss, metrics = train_epoch(train_loader, model, loss_fn, optimizer, cuda, log_interval, metrics)
 
         message = 'Epoch: {}/{}. Train set: Average loss: {:.4f}'.format(epoch + 1, n_epochs, train_loss)
@@ -24,7 +18,9 @@ def fit(train_loader, val_loader, model, loss_fn, optimizer, scheduler, n_epochs
 
         # 验证阶段
         val_loss, metrics = test_epoch(val_loader, model, loss_fn, cuda, metrics)
-        val_loss /= len(val_loader)
+        scheduler.step()
+        if on_epoch_end:
+            on_epoch_end(epoch + 1, val_loss)
 
         message += '\nEpoch: {}/{}. Validation set: Average loss: {:.4f}'.format(epoch + 1, n_epochs,
                                                                                  val_loss)
@@ -40,18 +36,18 @@ def train_epoch(train_loader, model, loss_fn, optimizer, cuda, log_interval, met
 
     model.train()
     losses = []
-    total_loss = 0
+    total_loss = seen = 0
 
     for batch_idx, (data, target) in enumerate(train_loader):
         target = target if len(target) > 0 else None
         if not type(data) in (tuple, list):
             data = (data,)
         if cuda:
-            data = tuple(d.cuda() for d in data)
+            data = tuple(d.cuda(non_blocking=True) for d in data)
             if target is not None:
-                target = target.cuda()
+                target = target.cuda(non_blocking=True)
 
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         # 前向传播：可能是 (img1, img2) 或 (a, p, n)
         outputs = model(*data)
 
@@ -67,7 +63,8 @@ def train_epoch(train_loader, model, loss_fn, optimizer, cuda, log_interval, met
         loss_outputs = loss_fn(*loss_inputs)
         loss = loss_outputs[0] if type(loss_outputs) in (tuple, list) else loss_outputs
         losses.append(loss.item())
-        total_loss += loss.item()
+        seen += len(data[0])
+        total_loss += losses[-1] * len(data[0])
 
         # 反向传播
         loss.backward()
@@ -86,7 +83,7 @@ def train_epoch(train_loader, model, loss_fn, optimizer, cuda, log_interval, met
             print(message)
             losses = []
 
-    total_loss /= (batch_idx + 1)
+    total_loss /= seen
     return total_loss, metrics
 
 
@@ -95,15 +92,15 @@ def test_epoch(val_loader, model, loss_fn, cuda, metrics):
         for metric in metrics:
             metric.reset()
         model.eval()
-        val_loss = 0
+        val_loss = seen = 0
         for batch_idx, (data, target) in enumerate(val_loader):
             target = target if len(target) > 0 else None
             if not type(data) in (tuple, list):
                 data = (data,)
             if cuda:
-                data = tuple(d.cuda() for d in data)
+                data = tuple(d.cuda(non_blocking=True) for d in data)
                 if target is not None:
-                    target = target.cuda()
+                    target = target.cuda(non_blocking=True)
 
             outputs = model(*data)
 
@@ -116,9 +113,10 @@ def test_epoch(val_loader, model, loss_fn, cuda, metrics):
 
             loss_outputs = loss_fn(*loss_inputs)
             loss = loss_outputs[0] if type(loss_outputs) in (tuple, list) else loss_outputs
-            val_loss += loss.item()
+            seen += len(data[0])
+            val_loss += loss.item() * len(data[0])
 
             for metric in metrics:
                 metric(outputs, target, loss_outputs)
 
-    return val_loss, metrics
+    return val_loss / seen, metrics

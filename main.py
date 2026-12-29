@@ -2,11 +2,12 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from torchvision import transforms
-from datasets import StatusDataset, SiameseStatusDataset, TripletStatusDataset
+from datasets import StatusDataset, SiameseStatusDataset, TripletStatusDataset, image_index
 from networks import EnhancedEmbeddingNet, EnhancedSiameseNet, EnhancedTripletNet
-from losses import ContrastiveLoss, OnlineTripletLoss
+from losses import ContrastiveLoss, TripletLoss
 from trainer import fit
-from utils import HardestNegativeTripletSelector
+import random
+import numpy as np
 import argparse
 import os
 
@@ -41,10 +42,17 @@ def main():
 
     parser.add_argument('--resume', type=str, default=None, help='继续训练的模型路径')
 
+    parser.add_argument('--workers', type=int, default=0)
+    parser.add_argument('--no-pretrained', action='store_true')
     args = parser.parse_args()
+    if args.batch_size < 2 or args.epochs < 1 or args.workers < 0:
+        parser.error('batch-size >= 2, epochs >= 1, workers >= 0')
+    random.seed(42)
+    np.random.seed(42)
+    torch.manual_seed(42)
 
     # 确保保存目录存在
-    os.makedirs(os.path.dirname(args.save_model), exist_ok=True)
+    os.makedirs(os.path.dirname(args.save_model) or '.', exist_ok=True)
 
 
     # 数据预处理 - 增强光照鲁棒性
@@ -66,83 +74,70 @@ def main():
     ])
 
     # 加载数据集（限制每类最多max_samples_per_class张）
-    base_dataset = StatusDataset(args.dataset_path,
-                                 transform=transform_train,
-                                 max_samples_per_class=args.max_samples_per_class)
-    print(f"数据集大小: {len(base_dataset)}")
-
+    index = image_index(args.dataset_path)
+    print(f"类别 ({len(index)}): {sorted(index)}")
+    embedding = EnhancedEmbeddingNet(pretrained=not (args.no_pretrained or args.resume))
     if args.model_type == 'siamese':
-        # --- 使用孪生网络 (Pair-based) ---
-        dataset = SiameseStatusDataset(base_dataset)
-        model = EnhancedSiameseNet(EnhancedEmbeddingNet())
+        wrapper = SiameseStatusDataset
+        model = EnhancedSiameseNet(embedding)
         loss_fn = ContrastiveLoss(args.margin)
+    else:
+        wrapper = TripletStatusDataset
+        model = EnhancedTripletNet(embedding)
+        loss_fn = TripletLoss(args.margin)
 
-        # 创建数据加载器
-        train_loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=4)
+    def loader(mode, transform):
+        dataset = wrapper(StatusDataset(args.dataset_path, transform,
+                                        args.max_samples_per_class, mode=mode, index=index))
+        print(f"{mode}: {len(dataset)}")
+        training = mode == 'train'
+        return DataLoader(dataset, batch_size=args.batch_size, shuffle=training,
+                          drop_last=training and len(dataset) % args.batch_size == 1,
+                          num_workers=args.workers, persistent_workers=args.workers > 0,
+                          pin_memory=args.cuda)
 
-        # 验证集
-        base_val_dataset = StatusDataset(args.dataset_path,
-                                         transform=transform_test,
-                                         max_samples_per_class=args.max_samples_per_class)
-        val_dataset = SiameseStatusDataset(base_val_dataset)
-        val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=4)
-
-    elif args.model_type == 'triplet':
-        # --- 使用三元组网络 (Triplet-based) ---
-        dataset = TripletStatusDataset(base_dataset)
-        model = EnhancedTripletNet(EnhancedEmbeddingNet())
-        # 使用 Hardest Negative 策略，专注于最难区分的样本
-        triplet_selector = HardestNegativeTripletSelector(args.margin)
-        loss_fn = OnlineTripletLoss(args.margin, triplet_selector)
-
-        # 创建数据加载器
-        train_loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=4)
-
-        # 验证集
-        base_val_dataset = StatusDataset(args.dataset_path,
-                                         transform=transform_test,
-                                         max_samples_per_class=args.max_samples_per_class)
-        val_dataset = TripletStatusDataset(base_val_dataset)
-        val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=4)
-
-    # 使用GPU
+    train_loader = loader('train', transform_train)
+    val_loader = loader('val', transform_test)
+    del index
     if args.cuda:
         model = model.cuda()
-        if isinstance(loss_fn, OnlineTripletLoss):
-            pass
 
-    # 优化器 - 使用AdamW优化器，相比Adam有更好的Weight Decay处理，泛化性更强
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-
-    # 学习率调度器 - 余弦退火，让学习率平滑下降
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
-
-    # 如果需要继续训练
     start_epoch = 0
-    if args.resume and os.path.exists(args.resume):
-        checkpoint = torch.load(args.resume)
+    best = float('inf')
+    classes = train_loader.dataset.status_dataset.classes
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True)
+        if checkpoint.get('classes', classes) != classes or checkpoint.get('model_type', args.model_type) != args.model_type:
+            raise ValueError('检查点的类别或模型类型不同')
         model.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         start_epoch = checkpoint['epoch']
-        print(f"从epoch {start_epoch}继续训练")
+        if 'scheduler_state_dict' in checkpoint:
+            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+            scheduler.T_max = args.epochs
+        best = checkpoint.get('best_loss', best)
+        del checkpoint
 
-    # 训练
-    print("开始训练...")
+    def save(epoch, val_loss):
+        nonlocal best
+        improved = val_loss < best
+        best = min(best, val_loss)
+        state = dict(epoch=epoch, classes=classes, model_type=args.model_type,
+                     model_state_dict=model.state_dict(), best_loss=best,
+                     scheduler_state_dict=scheduler.state_dict(),
+                     optimizer_state_dict=optimizer.state_dict())
+        paths = [args.save_model]
+        if improved:
+            paths.append(os.path.splitext(args.save_model)[0] + '.best.pth')
+        for path in paths:
+            torch.save(state, path + '.tmp')
+            os.replace(path + '.tmp', path)
 
-    # 增加 try-except 块，支持 Ctrl+C 安全退出并保存模型
-    try:
-        fit(train_loader, val_loader, model, loss_fn, optimizer, scheduler,
-            args.epochs, args.cuda, log_interval=10, metrics=[], start_epoch=start_epoch)
-    except KeyboardInterrupt:
-        print("\n\n检测到手动停止 (Ctrl+C)！正在保存当前模型，请稍候...")
-
-    # 保存模型 (无论是否手动停止，这里都会执行)
-    torch.save({
-        'epoch': args.epochs,
-        'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-    }, args.save_model)
-    print(f"模型已保存至: {args.save_model}")
+    fit(train_loader, val_loader, model, loss_fn, optimizer, scheduler,
+        args.epochs, args.cuda, log_interval=10, metrics=[], start_epoch=start_epoch,
+        on_epoch_end=save)
 
 
 if __name__ == '__main__':

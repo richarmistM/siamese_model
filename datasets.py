@@ -1,184 +1,152 @@
 import os
+import random
+import zipfile
+from collections import defaultdict
+from io import BytesIO
+from pathlib import Path
+
 import numpy as np
 from PIL import Image
-import torch
-from torch.utils.data import Dataset
-from torch.utils.data.sampler import BatchSampler
-from torchvision import transforms
+from torch.utils.data import Dataset, BatchSampler
+
+
+def image_index(root):
+    root = Path(root)
+    index = defaultdict(list)
+    extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff')
+    if root.is_dir():
+        for folder in root.iterdir():
+            if folder.is_dir() and not folder.name.startswith('.'):
+                index_paths = [str(p) for p in folder.iterdir()
+                               if p.name.lower().endswith(extensions) and p.is_file()]
+                if index_paths:
+                    index[folder.name] = index_paths
+    else:
+        with zipfile.ZipFile(root) as archive:
+            for name in archive.namelist():
+                parts = name.split('/')
+                if (len(parts) >= 2 and name.lower().endswith(extensions)
+                        and not any(p.startswith('.') or p == '__MACOSX' for p in parts)):
+                    index[parts[-2]].append(name)
+    if not index:
+        raise ValueError(f'找不到按类别分目录的图片: {root}')
+    return index
+
+
+def split_images(paths, mode, val_split):
+    # 只有原文件也存在时，才把末尾的 _数字 识别为增强编号。
+    stems = {Path(p).stem for p in paths}
+    groups = defaultdict(list)
+    for path in sorted(paths):
+        stem = Path(path).stem
+        while True:
+            parent, _, suffix = stem.rpartition('_')
+            if not suffix.isdecimal() or parent not in stems:
+                break
+            stem = parent
+        groups[stem].append(path)
+    rng = random.Random(42)
+    keys = list(groups)
+    rng.shuffle(keys)
+    if mode != 'all':
+        if len(keys) < 2:
+            raise ValueError(f'至少需要两组独立原图: {paths[0]}')
+        count = min(len(keys) - 1, max(1, round(len(keys) * val_split)))
+        keys = keys[:count] if mode == 'val' else keys[count:]
+    selected = [p for key in keys for p in groups[key]]
+    rng.shuffle(selected)
+    return selected
 
 
 class StatusDataset(Dataset):
-    """
-    基础状态标签数据集 (修改版)
-    功能：支持自动划分训练集和验证集 (Train/Val Split)
-    """
-
-    def __init__(self, root_dir, transform=None, max_samples_per_class=float('inf'), mode='train', val_split=0.2):
-        """
-        :param mode: 'train' (加载80%数据) 或 'val' (加载20%数据) 或 'all' (加载所有)
-        :param val_split: 验证集比例 (默认 0.2)
-        """
+    def __init__(self, root_dir, transform=None, max_samples_per_class=float('inf'),
+                 mode='train', val_split=0.2, index=None):
+        if mode not in ('train', 'val', 'all') or not 0 < val_split < 1 or max_samples_per_class < 1:
+            raise ValueError('请检查 mode、val_split 和 max_samples_per_class')
         self.root_dir = root_dir
         self.transform = transform
-        self.max_samples_per_class = max_samples_per_class
         self.mode = mode
+        self.is_zip = Path(root_dir).is_file()
+        self._archive = None
+        self._pid = None
+        index = image_index(root_dir) if index is None else index
+        self.classes = sorted(index)
+        self.class_to_idx = {name: i for i, name in enumerate(self.classes)}
+        self.img_paths, self.labels = [], []
+        for name, label in self.class_to_idx.items():
+            paths = split_images(index[name], mode, val_split)
+            paths = paths[:int(min(len(paths), max_samples_per_class))]
+            self.img_paths.extend(paths)
+            self.labels.extend([label] * len(paths))
 
-        # 定义所有状态类别
-        self.classes = [
-            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',  # 数字
-            'blank', '-', 'he', 'fen',  # 汉字
-            'open', 'close',  # 英文状态
-            'IndicatorLight-Bright',
-            'IndicatorLight-Dark',
-            'isolate_close', 'isolate_open',  # 刀闸
-            'I', 'O'  # IO标识
-        ]
+    def close(self):
+        if self._archive is not None:
+            self._archive.close()
+            self._archive = self._pid = None
 
-        self.class_to_idx = {cls_name: idx for idx, cls_name in enumerate(self.classes)}
-
-        if self.mode == 'train':
-            print(f"正在加载训练集 (保留 {(1 - val_split) * 100:.0f}%) ...")
-        elif self.mode == 'val':
-            print(f"正在加载验证集 (保留 {val_split * 100:.0f}%) ...")
-
-        self.img_paths = []
-        self.labels = []
-
-        # 使用固定的随机种子，确保 'train' 和 'val' 划分是互斥且固定的
-        # 这样不会出现同一张图既在训练集又在验证集的情况
-        rng = np.random.RandomState(42)
-
-        for class_name in self.classes:
-            class_dir = os.path.join(root_dir, class_name)
-            if os.path.exists(class_dir):
-                # 1. 获取所有图片并排序 (排序是为了保证跨平台/跨次运行时顺序一致)
-                all_imgs = sorted([f for f in os.listdir(class_dir)
-                                   if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp', '.tiff'))])
-
-                # 2. 随机打乱
-                rng.shuffle(all_imgs)
-
-                # 3. 截取最大样本数 (如果设置了 max_samples_per_class)
-                if len(all_imgs) > self.max_samples_per_class:
-                    all_imgs = all_imgs[:int(self.max_samples_per_class)]
-
-                # 4. 计算分割点
-                split_idx = int(len(all_imgs) * (1 - val_split))
-
-                # 5. 根据 mode 选择图片
-                if self.mode == 'train':
-                    selected_imgs = all_imgs[:split_idx]
-                elif self.mode == 'val':
-                    selected_imgs = all_imgs[split_idx:]
-                else:  # 'all'
-                    selected_imgs = all_imgs
-
-                for img_name in selected_imgs:
-                    self.img_paths.append(os.path.join(class_dir, img_name))
-                    self.labels.append(self.class_to_idx[class_name])
-
-        print(f"[{self.mode}] 加载完成: 共 {len(self.img_paths)} 张图片")
+    def __getstate__(self):
+        return dict(self.__dict__, _archive=None, _pid=None)
 
     def __len__(self):
-        return len(self.img_paths)
+        return len(self.labels)
 
     def __getitem__(self, idx):
-        img_path = self.img_paths[idx]
-        label = self.labels[idx]
-
+        path = self.img_paths[idx]
+        source = path
+        if self.is_zip:
+            if self._pid != os.getpid():
+                self._archive = zipfile.ZipFile(self.root_dir)
+                self._pid = os.getpid()
+            source = BytesIO(self._archive.read(path))
         try:
-            image = Image.open(img_path).convert('RGB')
-        except Exception as e:
-            print(f"Error loading image {img_path}: {e}")
-            image = Image.new('RGB', (224, 224), color='black')
-
-        if self.transform:
-            image = self.transform(image)
-
-        return image, label
+            with Image.open(source) as src:
+                image = src.convert('RGB')
+        except OSError as exc:
+            raise OSError(f'图片读取失败: {path}') from exc
+        return (self.transform(image) if self.transform else image), self.labels[idx]
 
 
-class SiameseStatusDataset(Dataset):
-    """
-    孪生网络数据集 (Siamese Network Dataset)
-
-    """
-
-    def __init__(self, status_dataset, transform=None):
-        self.status_dataset = status_dataset
-        self.transform = transform
-        # 构建标签映射
-        self.labels = [status_dataset.labels[i] for i in range(len(status_dataset))]
-        self.labels_set = set(self.labels)
-        self.label_to_indices = {label: [i for i, lbl in enumerate(self.labels) if lbl == label]
-                                 for label in self.labels_set}
-
-    def __getitem__(self, index):
-        target = np.random.randint(0, 2)
-        img1, label1 = self.status_dataset[index]
-
-        if target == 1:
-            same_class_indices = self.label_to_indices[label1]
-            if len(same_class_indices) > 1:
-                siamese_index = index
-                while siamese_index == index:
-                    siamese_index = np.random.choice(same_class_indices)
-                img2, _ = self.status_dataset[siamese_index]
-            else:
-                img2 = img1
-        else:
-            other_classes = [c for c in self.labels_set if c != label1]
-            if other_classes:
-                other_class = np.random.choice(other_classes)
-                other_indices = self.label_to_indices[other_class]
-                siamese_index = np.random.choice(other_indices)
-                img2, _ = self.status_dataset[siamese_index]
-            else:
-                img2 = img1
-        return (img1, img2), target
-
-    def __len__(self):
-        return len(self.status_dataset)
-
-
-class TripletStatusDataset(Dataset):
-    """
-    三元组网络数据集 (Triplet Network Dataset)
-
-    """
-
+class _MetricDataset(Dataset):
     def __init__(self, status_dataset):
         self.status_dataset = status_dataset
-        # 构建标签映射
-        self.labels = [status_dataset.labels[i] for i in range(len(status_dataset))]
-        self.labels_set = set(self.labels)
-        self.label_to_indices = {label: [i for i, lbl in enumerate(self.labels) if lbl == label]
-                                 for label in self.labels_set}
-
-    def __getitem__(self, index):
-        img1, label1 = self.status_dataset[index]
-        positive_indices = self.label_to_indices[label1]
-        if len(positive_indices) > 1:
-            positive_index = index
-            while positive_index == index:
-                positive_index = np.random.choice(positive_indices)
-            img2, _ = self.status_dataset[positive_index]
-        else:
-            img2 = img1
-
-        negative_classes = [c for c in self.labels_set if c != label1]
-        if negative_classes:
-            negative_class = np.random.choice(negative_classes)
-            negative_indices = self.label_to_indices[negative_class]
-            negative_index = np.random.choice(negative_indices)
-            img3, _ = self.status_dataset[negative_index]
-        else:
-            img3 = img1
-
-        return (img1, img2, img3), []
+        self.labels = status_dataset.labels
+        self.label_to_indices = defaultdict(list)
+        for i, label in enumerate(self.labels):
+            self.label_to_indices[label].append(i)
+        if len(self.label_to_indices) < 2 or min(map(len, self.label_to_indices.values())) < 2:
+            raise ValueError('配对需要至少两类，每类在当前划分中至少两张图')
+        self.others = {k: [j for j in self.label_to_indices if j != k]
+                       for k in self.label_to_indices}
 
     def __len__(self):
-        return len(self.status_dataset)
+        return len(self.labels)
+
+    def rng(self, index):
+        return random.Random(42 + index) if self.status_dataset.mode == 'val' else random
+
+    def partner(self, index, positive, rng):
+        label = self.labels[index]
+        if not positive:
+            label = rng.choice(self.others[label])
+        indices = self.label_to_indices[label]
+        other = rng.choice(indices)
+        while other == index:
+            other = rng.choice(indices)
+        return self.status_dataset[other][0]
+
+
+class SiameseStatusDataset(_MetricDataset):
+    def __getitem__(self, index):
+        rng = self.rng(index)
+        target = rng.randrange(2)
+        return (self.status_dataset[index][0], self.partner(index, target, rng)), target
+
+
+class TripletStatusDataset(_MetricDataset):
+    def __getitem__(self, index):
+        rng = self.rng(index)
+        return (self.status_dataset[index][0], self.partner(index, True, rng),
+                self.partner(index, False, rng)), []
 
 
 class BalancedBatchSampler(BatchSampler):

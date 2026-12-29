@@ -33,7 +33,7 @@ parser.add_argument('--batch-size', type=int, default=64, help='提取特征时�
 parser.add_argument('--cuda', action='store_true', default=torch.cuda.is_available(), help='是否使用GPU')
 parser.add_argument('--plot-method', type=str, default='pca', choices=['pca', 'tsne'],
                     help='可视化降维方法 (pca 或 tsne)')
-args = parser.parse_args()
+__test__ = False
 
 
 
@@ -50,11 +50,11 @@ def get_transform():
 def load_embedding_model(model_path, cuda):
     """加载模型并返回特征提取部分"""
     # 这里的 num_classes 仅用于初始化结构，不影响权重加载
-    embedding_net = EnhancedEmbeddingNet(num_classes=27)
+    embedding_net = EnhancedEmbeddingNet(pretrained=False)
     model = EnhancedSiameseNet(embedding_net)
 
     print(f"正在加载模型: {model_path}")
-    checkpoint = torch.load(model_path, map_location='cuda' if cuda else 'cpu')
+    checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
     model.load_state_dict(checkpoint['model_state_dict'])
 
     model.eval()
@@ -204,11 +204,11 @@ def main():
 
     # 加载训练集 (mode='train')
     train_dataset = StatusDataset(args.dataset_path, transform=transform, mode='train', val_split=0.2)
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=False, num_workers=4)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     # 加载验证集 (mode='val')
     val_dataset = StatusDataset(args.dataset_path, transform=transform, mode='val', val_split=0.2)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=4)
+    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
 
     # 2. 提取特征
     print("\n" + "=" * 50)
@@ -261,4 +261,5 @@ def main():
 
 
 if __name__ == '__main__':
+    args = parser.parse_args()
     main()

@@ -16,19 +16,31 @@
 
 ---
 
-## 📂 支持的检测类别
+## 数据与训练
 
-目前模型支持以下 **27 类** 状态标签的检测：
+直接传入 ZIP 或解压后的类别根目录。每个子目录对应一类，ZIP 可多包一层根目录。
+本次数据共 167,776 张、20 类，包括数字 0–9、`-`、`k`，以及
+`10`、`char-fenhe`、`isolate` 的 open/close 状态和 IndicatorLight 的 Bright/Dark 状态。
+类别按目录名排序，使用旧模型时请核对类别顺序。
 
-* **数字**: `0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`
-* **符号**: `blank` (空), `-` (减号)
-* **汉字**: `he` (合), `fen` (分)
-* **英文**: `open`, `close`
-* **指示灯**: `IndicatorLight-Bright` (亮), `IndicatorLight-Dark` (灭)
-* **刀闸状态**: `isolate_open` (分闸), `isolate_close` (合闸)
-* **IO 标识**: `I`, `O`
+每类按原图组随机划分约 80% 训练、20% 验证，固定种子 42。
+若同目录存在 `a.jpg`，则 `a_0.jpg` 等数字后缀版本随原图分组。
+其他命名方式或缺失原图时需要自行核对分组。每个划分中每类至少需要两张图片才能训练。
+`--max-samples-per-class` 在划分后对两边分别限量。验证配对固定，分类参考图只来自训练集。
 
----
+在仓库根目录执行，以下示例假设压缩包位于上一级目录。
+
+```powershell
+python -m pip install -r requirements.txt
+python -m unittest test_pipeline
+python main.py --dataset-path "../孪生网络训练样本.zip" --batch-size 8 --epochs 30
+python test_model0.py --dataset-path "../孪生网络训练样本.zip" --model-path saved_models/siamese_model.best.pth
+```
+
+默认使用 ImageNet 预训练权重。离线检查可加 `--no-pretrained --max-samples-per-class 2 --epochs 1`。
+三元组训练加 `--model-type triplet --save-model saved_models/triplet.pth`。
+每轮保存最新检查点和验证损失最低的 `.best.pth`。中断后用 `--resume saved_models/siamese_model.pth`
+恢复上一完整轮，保持数据和训练参数一致。`--workers` 默认 0，每增加一个进程都会额外加载 ZIP 索引。
 
 ## 🛠️ 目录结构
 
@@ -50,4 +62,4 @@
 ├── test_model0.py          # 单张图片推理与批量准确率测试
 ├── metrics.py              # 评价指标
 └── README.md               # 项目说明文档
-
+```

@@ -34,7 +34,7 @@ parser.add_argument('--cuda', action='store_true', default=torch.cuda.is_availab
 parser.add_argument('--ref-samples-per-class', type=int, default=5, help='每个类别选取的参考样本数（计算类平均嵌入）')
 parser.add_argument('--test-samples-per-class', type=int, default=10, help='每个类别选取的测试样本数（计算准确率）')
 parser.add_argument('--distance-type', type=str, choices=['euclidean', 'cosine'], default='cosine', help='距离计算方式')
-args = parser.parse_args()
+__test__ = False
 
 
 # -------------------------- 数据预处理 --------------------------
@@ -51,11 +51,11 @@ def get_transform():
 def load_model(model_path, cuda):
     """加载训练好的孪生网络模型，并提取其中的 Feature Embedding 部分"""
     # 初始化模型结构
-    embedding_net = EnhancedEmbeddingNet(num_classes=27)
+    embedding_net = EnhancedEmbeddingNet(pretrained=False)
     model = EnhancedSiameseNet(embedding_net)
 
     # 加载权重
-    checkpoint = torch.load(model_path, map_location='cuda' if cuda else 'cpu')
+    checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
     model.load_state_dict(checkpoint['model_state_dict'])
 
     # 设置为评估模式 (关闭 Dropout, BatchNorm 使用移动平均值)
@@ -102,11 +102,10 @@ def generate_class_reference_embeddings(embedding_net, dataset, ref_samples_per_
     class_embeddings = {cls: [] for cls in class_names}
 
     with torch.no_grad():
-        for img_path, label in zip(base_dataset.img_paths, base_dataset.labels):
+        for tensor, label in base_dataset:
             cls_name = idx_to_class[label]
             # 加载并预处理图像
-            img = Image.open(img_path).convert('RGB')
-            img_tensor = transform(img).unsqueeze(0)  # [1, 3, 224, 224]
+            img_tensor = tensor.unsqueeze(0)  # [1, 3, 224, 224]
             if cuda:
                 img_tensor = img_tensor.cuda()
             # 生成嵌入向量
@@ -179,7 +178,7 @@ def test_dataset_accuracy(embedding_net, dataset_path, class_ref_embeds, test_sa
     base_dataset = StatusDataset(
         root_dir=dataset_path,
         transform=transform,
-        max_samples_per_class=test_samples_per_class
+        mode='val', max_samples_per_class=test_samples_per_class
     )
 
     idx_to_class = {v: k for k, v in base_dataset.class_to_idx.items()}
@@ -190,13 +189,12 @@ def test_dataset_accuracy(embedding_net, dataset_path, class_ref_embeds, test_sa
     print(f"【数据集批量测试】每个类别选取 {test_samples_per_class} 个样本")
 
     with torch.no_grad():
-        for img_path, label in zip(base_dataset.img_paths, base_dataset.labels):
+        for tensor, label in base_dataset:
             true_cls = idx_to_class[label]
             total += 1
 
             # 预处理图片并生成嵌入
-            img = Image.open(img_path).convert('RGB')
-            img_tensor = transform(img).unsqueeze(0)
+            img_tensor = tensor.unsqueeze(0)
             if cuda:
                 img_tensor = img_tensor.cuda()
             test_embed = embedding_net(img_tensor)
@@ -229,6 +227,7 @@ def test_dataset_accuracy(embedding_net, dataset_path, class_ref_embeds, test_sa
 
 # -------------------------- 主函数 --------------------------
 if __name__ == '__main__':
+    args = parser.parse_args()
     # 1. 加载模型
     print("加载模型...")
     embedding_net = load_model(args.model_path, args.cuda)
@@ -249,7 +248,7 @@ if __name__ == '__main__':
         print(f"单张图片测试失败: {e}")
 
 
-    # 4. 数据集批量测试（计算准确率）(训练集）
+    # 4. 数据集批量测试（计算准确率）（验证集）
     test_dataset_accuracy(
         embedding_net, args.dataset_path, class_ref_embeds, args.test_samples_per_class, args.cuda, args.distance_type
     )

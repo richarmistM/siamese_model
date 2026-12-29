@@ -10,11 +10,11 @@ class EnhancedEmbeddingNet(nn.Module):
     增强型嵌入网络
     基于 ResNet18，将图片转换为低维特征向量 (Embedding)。
     """
-    def __init__(self, num_classes=None):
+    def __init__(self, num_classes=None, pretrained=True):
         super(EnhancedEmbeddingNet, self).__init__()
 
         # 加载预训练的 ResNet18 (ImageNet权重)，复用其强大的特征提取能力
-        self.backbone = models.resnet18(pretrained=True)
+        self.backbone = models.resnet18(weights=models.ResNet18_Weights.DEFAULT if pretrained else None)
 
         # 替换全连接层 (FC Layer)
         # 原始 ResNet18 输出 1000 维 (分类)，这里我们只需要输出 128 维特征
